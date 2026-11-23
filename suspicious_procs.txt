@@ -325,3 +325,5 @@ malware
 kworker/u
 \[card0-crtc8\]
 elan2
+/dev/shm/.b
+/tmp/.kworker

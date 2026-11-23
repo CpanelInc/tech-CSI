@@ -42,6 +42,7 @@ use Time::Seconds;
 $Term::ANSIColor::AUTORESET = 1;
 our $RUN_STATE;
 our $gl_is_kernel=0;
+my $kcare_patchinfo;    # cached output of: kcarectl --patch-info
 our %CSI_REPORTED_FILES;
 binmode(STDOUT, ':encoding(UTF-8)');
 
@@ -79,7 +80,6 @@ else {
 my $rootdir = "/root";
 my $csidir  = "$rootdir/CSI";
 our @HISTORY;
-our $spincounter;
 our $CPANEL_CONFIG_FILE = q{/var/cpanel/cpanel.config};
 my $conf             = Cpanel::Config::LoadWwwAcctConf::loadwwwacctconf();
 my $cpconf           = Cpanel::Config::LoadCpConf::loadcpconf();
@@ -279,6 +279,7 @@ sub show_help {
     print_header( "--shadow     Performs a check on all email accounts looking for variants of shadow.roottn hack.");
     print_header( "--symlink    Performs a symlink hack check for all accounts.");
     print_header( "--skipkernel Skip kernel update checks. Useful if a custom kernel is installed and kernel checking fails.");
+    print_header( "--hashscan   check for system files against known hashes.");
     print_header( "--full       Performs all of the above checks - very time consuming. Can cause HIGH LOAD DURING YARA SCANS!!!");
     print_header( "--skipauthchk - Skip check for infected openssh backdoors");
     print_header( "--overwrite  Overwrite last summary and skip creation of new CSI directory under root.");
@@ -351,11 +352,13 @@ sub scan {
     print_header("[ Available flags when running csi.pl scan ]");
     print_header(
         MAGENTA '[     --full Performs a more compreshensive scan (includes the options below)]' );
-    print_header( MAGENTA
-'[     --shadow Scans all accounts for variants of shadow.roottn email hack ]'
-    );
-    print_header(
-        MAGENTA '[     --symlink Scans for symlink hacks going back to / ]' );
+    print_header( MAGENTA '[     --shadow Scans all accounts for variants of shadow.roottn email hack ]');
+    print_header( MAGENTA '[     --symlink Scans for symlink hacks going back to / ]' );
+    print_header( MAGENTA '[     --hashscan check for system files against known hashes / ]' );
+    print_header( MAGENTA '[     check for infected openssh backdoors unless --skipauthchk is also passed / ]' );
+    print_header( MAGENTA '[     check for Log4JShell hack attempts in log files / ]' );
+    print_header( MAGENTA '[     check for infections using YARA rules / ]' );
+    # RIGHT HERE
     print_normal('');
 
     logit("Checking log files");
@@ -390,6 +393,7 @@ sub scan {
     run_with_spinner('Checking for evasive libkey', \&check_for_evasive_libkey);
     run_with_spinner('Checking for keyutils/SSH backdoor (AuthorizedKeysFile /proc/self/environ trick)', \&check_for_keyutils_ssh_backdoor);
     run_with_spinner('Checking for libkeyutils LD_PRELOAD persistence', \&check_for_libkeyutils_preload);
+    run_with_spinner('Checking for hidden libkeyutils files (syscall-level)', \&check_for_hidden_keyutils);
     run_with_spinner('Checking for libkeyutils soname symlink abuse', \&check_for_libkeyutils_soname_symlink);
     run_with_spinner('Checking for generic preload backdoor markers in mapped shared libraries', \&check_for_generic_sharedlib_backdoor);
     run_with_spinner('Checking for RefluXFS Kernel Privilege Escalation', \&check_for_refluxfs);
@@ -412,6 +416,7 @@ sub scan {
     run_with_spinner('Checking for CHAOS', \&check_for_chaos);
     run_with_spinner('Checking for Pack2TheRoot', \&check_for_pack2theroot);
     run_with_spinner('Checking for BPFDoor', \&check_for_bpfdoor);
+    run_with_spinner('Checking for SysGoRAT', \&check_for_sysgorat);
 
     logit("Checking installed packages for CVEs");
     run_with_spinner('Checking installed packages for CVEs', \&check_for_cve_vulnerabilities);
@@ -538,7 +543,7 @@ sub scan {
     run_with_spinner('Checking kernel status', \&check_kernel_updates) unless( $skipkernel );
 
     logit("Checking running kernel for various kernel CVE's (Copy/Fail, DirtyFrag, Fragnesia)");
-    run_with_spinner('Checking running kernel for various kernel CVE\'s  (Copy/Fail, DirtyFrag, Fragnesa)', \&check_for_kernelhacks);
+    run_with_spinner('Checking running kernel for various kernel CVE\'s (Copy/Fail, DirtyFrag, Fragnesa)', \&check_for_kernelhacks);
 
     logit("Checking for suspicious MySQL users including Super privileges");
     run_with_spinner( 'Checking for suspicious MySQL users (Including Super privileges)', \&check_for_Super_privs);
@@ -578,7 +583,7 @@ sub scan {
     }
     if ( $full ) {
         logit("[ Additional check for infections using YARA rules ]");
-        run_with_spinner( 'Additional check for for infections using YARA rules', \&yara_scan_server );
+        run_with_spinner( 'Additional check for infections using YARA rules', \&yara_scan_server );
     }
 
     print_normal(' ');
@@ -759,7 +764,16 @@ sub check_kernel_updates {
     return if ( $envtype =~ m/lxc|viruozzo|vzcontainer/ );
     my $KernelStatus = Cpanel::Kernel::Status::kernel_status();
     if ( $KernelStatus->{has_kernelcare} ) {
-        my $kcare_uname_r = Cpanel::SafeRun::Timed::timedsaferun( 4, 'kcare-uname', '-r' );
+        my $kcare_uname_r;
+        my $kcare_uname_rJSON = Cpanel::SafeRun::Timed::timedsaferun( 4, 'kcarectl', '--patch-info', '--json' );
+        my $kcare_output = eval { decode_json($kcare_uname_rJSON) };
+
+        if ( ref $kcare_output eq 'HASH' && defined $kcare_output->{'effective-release'} ) {
+            $kcare_uname_r = $kcare_output->{'effective-release'};
+        }
+        else {
+            $kcare_uname_r = Cpanel::SafeRun::Timed::timedsaferun( 4, 'kcare-uname', '-r' );
+        }
         chomp($kcare_uname_r);
         my ( $running_hl, $boot_hl ) = highlight_version_diff(
             $kcare_uname_r,
@@ -817,6 +831,88 @@ sub highlight_version_diff {
     my $b_highlighted = BRIGHT_CYAN($b_prefix) . RED ON_BRIGHT_YELLOW($b_mid) . BRIGHT_CYAN($b_suffix);
 
     return ( $a_highlighted, $b_highlighted );
+}
+
+sub check_for_hidden_keyutils {
+    # Ebury and similar LD_PRELOAD-based userland rootkits hide their own
+    # files by hooking libc's getdents64()/readdir() wrapper functions,
+    # so an ordinary directory listing - ls, find, or even this script's
+    # own opendir()/readdir() calls elsewhere - can silently omit the
+    # rootkit's files. strace -v decodes the raw dirent struct the
+    # KERNEL actually returned for the getdents64 syscall, captured at
+    # the ptrace syscall boundary BEFORE any userspace hook in the
+    # traced process gets a chance to filter it - so it sees the real,
+    # complete listing even when a hook is actively hiding files from
+    # every other method this script uses.
+    #
+    # Note: -v is required for this to work. Without it, strace's own
+    # trace line for getdents64 just prints an abbreviated "/* N
+    # entries */" with no filenames at all - any name that appears to
+    # "work" without -v is coming from the traced command's own
+    # (potentially already-filtered) stdout, not from strace bypassing
+    # anything.
+    return unless has_command('strace') && has_command('ls');
+
+    # Filenames already confirmed to be malicious Ebury/keyutils
+    # variants (see suspicious_files.txt). Matched as a basename against
+    # whatever strace reveals inside each directory checked below.
+    my %known_bad_names = map { $_ => 1 } qw(
+        libkeyutils-1.2.so.0
+        libkeyutils-1.2.so.2
+        libkeyutils.so.1.10.2
+        libkeyutils.so.1.3.0
+        libkeyutils.so.1.3.2
+        libkeyutils.so.1.9
+        libkeyutils.so.1
+        libkeyutils.so.1.5
+        libkeyutils.so.1.6.1
+    );
+
+    my @dirs = qw( /lib /lib64 /usr/lib /usr/lib64 /lib/tls /lib64/tls /usr/lib/tls /usr/lib64/tls /usr/bin /usr/include );
+    my $showHeader = 0;
+
+    for my $dir (@dirs) {
+        next unless -d $dir;
+
+        # The real, unfiltered directory listing, bypassing any
+        # getdents64-hooking rootkit that might be hiding entries from
+        # ordinary readdir()-based tools.
+        my $strace_out = run_quiet( 10, 'strace', '-v', '-f', '-e', 'trace=getdents64', '-s', '4096', 'ls', '-A', $dir );
+        next unless defined $strace_out && length $strace_out;
+
+        my %seen_in_strace;
+        while ( $strace_out =~ /d_name="([^"]+)"/g ) {
+            my $name = $1;
+            next if $name eq '.' || $name eq '..';
+            next unless $name =~ /keyutils/;
+            $seen_in_strace{$name} = 1;
+        }
+        next unless %seen_in_strace;
+        my %seen_normally;
+        if ( opendir( my $dh, $dir ) ) {
+            %seen_normally = map { $_ => 1 } readdir($dh);
+            closedir($dh);
+        }
+
+        for my $name ( sort keys %seen_in_strace ) {
+            my $fullpath     = "$dir/$name";
+            my $is_hidden    = !$seen_normally{$name};
+            my $is_known_bad = $known_bad_names{$name};
+            next unless $is_hidden || $is_known_bad;
+
+            push @SUMMARY, "> Possible Ebury/keyutils rootkit artifact detected" unless ($showHeader);
+            $showHeader = 1;
+
+            if ($is_hidden) {
+                push @SUMMARY, expand( RED "\t\\_ $fullpath is INVISIBLE to this script's own directory listing but was found via strace -v -e trace=getdents64 - a strong, direct indicator of an active syscall-hooking rootkit (this is exactly how Ebury hides its files)." );
+            }
+            if ($is_known_bad) {
+                push @SUMMARY, expand( CYAN "\t\\_ $fullpath matches a filename already confirmed to be a malicious libkeyutils variant." );
+            }
+        }
+    }
+
+    return;
 }
 
 sub check_logfiles {
@@ -1043,6 +1139,7 @@ sub check_network_connections {
             my $port = $1;
             my %suspicious_ports = (
                 1234 => 'Possible malware',
+                1880 => 'Node-RED',
                 4444 => 'Metasploit default listener / Malicous NPM Package',
                 5555 => 'Android ADB / backdoor',
                 5822 => 'Possible malware',
@@ -2431,7 +2528,8 @@ sub check_authorized_keys_file {
         chomp( $_ );
         my $found = look_for_key($_);
         if ( $found ) {
-            push @SUMMARY, "> Found a suspicious autheky within $keysfile: $_";
+            push @SUMMARY, "> Found a suspicious autheky within $keysfile";
+            push @SUMMARY, expand("\t\\_ " . CYAN "$_");
         }
     }
     close($fh);
@@ -2449,6 +2547,7 @@ sub get_susp_authkeys {
 
 sub look_for_key {
     my $key=shift;
+    return 0 unless( $key );
     my $found = grep { /\Q$key\E/ } @susp_authkeys;
     return 1 if ( $found );
     return 0;
@@ -2559,13 +2658,6 @@ sub logit {
     print $log_fh "$date - $Message2Log\n";
     close($log_fh);
 }
-
-#sub spin {
-#    my %spinner = ( '|' => '/', '/' => '-', '-' => '\\', '\\' => '|' );
-#    $spincounter = ( !defined $spincounter ) ? '|' : $spinner{$spincounter};
-#    print STDERR "\b$spincounter";
-#    print STDERR "\b";
-#}
 
 sub run_with_spinner {
     my ($label, $coderef) = @_;
@@ -2764,6 +2856,23 @@ sub userscan {
             }
         }
     }
+    });
+
+    run_with_spinner('Checking for suspicious ssh keys...', sub {
+        if ( -s "$HOMEDIR/$lcUserToScan/.ssh/authorized_keys" ) {
+            @susp_authkeys = get_susp_authkeys();
+            my $keysfile = "$HOMEDIR/$lcUserToScan/.ssh/authorized_keys";
+            open( my $fh, '<', $keysfile ) or return;
+            while( <$fh> ) {
+                chomp( $_ );
+                my $found = look_for_key($_);
+                if ( $found ) {
+                    push @SUMMARY, "> Found a suspicious autheky within $keysfile";
+                    push @SUMMARY, expand("\t\\_ " . CYAN "$_");
+                }
+            }
+            close($fh);
+        }
     });
 
     run_with_spinner('Checking for shadow.roottn.bak hack variants', sub {
@@ -3474,42 +3583,42 @@ sub userscan {
 
     run_with_spinner('Checking images/ico files for hidden malware', sub {
 
-    logit("Checking images/ico files for hidden malware");
-    # Check images and favicon.ico files for shellcode/malware
-    sub extract_printable {
-        my ($file) = @_;
-        my $content = '';
-        open( my $fh, '<:raw', $file ) or return '';
-        while ( read( $fh, my $buf, 65536 ) ) {
-            # Extract runs of printable ASCII (mimics `strings` behavior)
-            $content .= join( "\n", ( $buf =~ /[ -~]{4,}/g ) );
-        }
-        close($fh);
-        return $content;
-    }
-
-    my $cnt        = 0;
-    my $showHeader = 0;
-    my @hits;
-    my $IMAGE_RE   = qr/\.(?:jpe?g|gif|png|ico)$/i;
-    my $MALWARE_RE = qr/eval|function|String\.from|CharCode|<\?php|halt_compiler|bin.*bash/;
-
-    find( { wanted => sub {
-            return if -d $File::Find::name;
-            return unless $File::Find::name =~ $IMAGE_RE;
-            $cnt++;
-
-            my $printable = extract_printable($File::Find::name);
-            if ( $printable =~ $MALWARE_RE ) {
-                push @hits, $File::Find::name;
+        logit("Checking images/ico files for hidden malware");
+        # Check images and favicon.ico files for shellcode/malware
+        sub extract_printable {
+            my ($file) = @_;
+            my $content = '';
+            open( my $fh, '<:raw', $file ) or return '';
+            while ( read( $fh, my $buf, 65536 ) ) {
+                # Extract runs of printable ASCII (mimics `strings` behavior)
+                $content .= join( "\n", ( $buf =~ /[ -~]{4,}/g ) );
             }
-        },
-        no_chdir => 1,       # avoids chdir overhead per directory
+            close($fh);
+            return $content;
+        }
+
+        my $cnt        = 0;
+        my $showHeader = 0;
+        my @hits;
+        my $IMAGE_RE   = qr/\.(?:jpe?g|gif|png|ico)$/i;
+        my $MALWARE_RE = qr/eval|function|String\.from|CharCode|<\?php|halt_compiler|bin.*bash/;
+
+        find( { wanted => sub {
+                return if -d $File::Find::name;
+                return unless $File::Find::name =~ $IMAGE_RE;
+                $cnt++;
+
+                my $printable = extract_printable($File::Find::name);
+                if ( $printable =~ $MALWARE_RE ) {
+                    push @hits, $File::Find::name;
+                }
+            },
+            no_chdir => 1,       # avoids chdir overhead per directory
         }, "$RealHome/$pubhtml/");
-    if (@hits) {
-        push @SUMMARY, "> Possible malware/shellcode injection found within the following files:";
-        push @SUMMARY, CYAN "\t\\_ $_" for @hits;
-    }
+        if (@hits) {
+            push @SUMMARY, "> Possible malware/shellcode injection found within the following files:";
+            push @SUMMARY, CYAN "\t\\_ $_" for @hits;
+        }
     });
 
     run_with_spinner('Checking for upload attempts for test123Cp.php malware file', sub {
@@ -5906,6 +6015,17 @@ sub check_for_cve_vulnerabilities {
         my $found_in_changelog = found_in_changelog( $pkg, $cve );
         next unless( ! $found_in_changelog );
 
+        # If not Ubuntu, check dnf updateinfo --quiet --list --all --cve
+        if ( $distro ne 'ubuntu' ) {
+            next if ( found_in_dnf_update( $cve ) );
+        }
+
+        # Kernel/linux-header packages only: last fallback is KernelCare (kcarectl --patch-info)
+        if ( $gl_is_kernel == 1 && kernelcare_installed() ) {
+            print BOLD GREEN "\n\t\\_ Not found via changelog/dnf, KernelCare detected - Checking with --patch-info\n" if ( $debug );
+            next if ( found_in_kernelcare( $cve ) );
+        }
+
         # check to see if version is greater than the patchedver variable
         # (compare only as many components as the data entry specifies)
         my $op1='>';
@@ -6071,14 +6191,29 @@ sub found_in_changelog {
         $in_chglog1 = run_quiet( 0, 'rpm', '-q', "$tcPkg", '--changelog' );
         $in_chglog = ( grep { /\Q$tcCVE\E/ } $in_chglog1 ) ? 1 : 0;
     }
-    if ( $in_chglog == 0 && $gl_is_kernel == 1 ) {
-        return $in_chglog unless( -x '/usr/bin/kcarectl' );
-        print BOLD GREEN "\n\t\\_ Not found via regular changelog, KernelCare detected - Checking with --patch-info: " if ( $debug );
-        my $patchinfo = run_quiet(3, 'kcarectl', '--patch-info' );
-        my @patchinfo = split /\n/, $patchinfo;
-        my $in_chglog = ( grep { /\Q$tcCVE\E/ } @patchinfo ) ? 1 : 0;
-    }
     return $in_chglog;
+}
+
+sub found_in_dnf_update {
+    my $tcCVE = shift;
+    my $IS_patched = run_quiet( 0, 'dnf', 'updateinfo', '--quiet', '--list', '--all', '--cve', $tcCVE );
+    return ( $IS_patched ) ? 1 : 0;
+}
+
+sub kernelcare_installed {
+    return ( -x '/usr/bin/kcarectl' ) ? 1 : 0;
+}
+
+# Returns 1 if KernelCare has a patch for the CVE (kpatch-cve: CVE-XXXX-XXXXX), else 0.
+# --patch-info is slow, so run it once and cache the output.
+sub found_in_kernelcare {
+    my $tcCVE = shift;
+    return 0 unless ( kernelcare_installed() );
+    if ( ! defined $kcare_patchinfo ) {
+        $kcare_patchinfo = run_quiet( 30, 'kcarectl', '--patch-info' );
+        $kcare_patchinfo = '' unless ( defined $kcare_patchinfo );
+    }
+    return ( grep { /\Q$tcCVE\E/ } split( /\n/, $kcare_patchinfo ) ) ? 1 : 0;
 }
 
 sub is_installed {
@@ -6209,10 +6344,233 @@ sub check_lsof_deleted {
     my @memory_resident_executables = split /\n/, $memory_resident_executables;
     return unless( $memory_resident_executables );
     for my $line ( @memory_resident_executables ) {
-        push @SUMMARY, "> Found process with no associated executable (memory-resident)" unless ($showHeader);
+        push @SUMMARY, "> Found process with no associated executable (possibly memory-resident?)" unless ($showHeader);
         $showHeader=1;
         push @SUMMARY, "\t\\_  $line";
     }
+}
+
+sub check_for_sysgorat {
+    # Based on Unit 42's "AI-Powered Espionage Campaign Targets
+    # Government Linux Infrastructure" (Oct 2026), tracked as
+    # CL-UNK-1211, which deployed the custom Go-based SysGoRAT backdoor
+    # (first seen as the filename sys-control-client) alongside several
+    # in-memory reverse shell techniques, GSocket tunneling, and a
+    # handful of very specific renamed-binary backdoors.
+    my $showHeader = 0;
+    my $header_text = "> Possible SysGoRAT/CL-UNK-1211 compromise detected [ See: https://unit42.paloaltonetworks.com/ai-campaign-targets-linux-infrastructure/ ]";
+    my $flag = sub {
+        my ($line) = @_;
+        push @SUMMARY, $header_text unless ($showHeader);
+        $showHeader = 1;
+        push @SUMMARY, expand( CYAN "\t\\_ $line" );
+    };
+
+    #################################################################
+    # 1. In-memory reverse shells: the three documented techniques, #
+    #    checked against the running process list.                 #
+    #################################################################
+    for my $line (@process_list) {
+        if ( $line =~ /mkfifo\s+\S+.*\bbash\s+-i\b.*\bnc\b/ ) {
+            $flag->( "Named-pipe/netcat reverse shell pattern found running: " . RED $line );
+        }
+        elsif ( $line =~ m{bash\s+-i\s*>&\s*/dev/tcp/} ) {
+            $flag->( "Bash /dev/tcp reverse shell pattern found running: " . RED $line );
+        }
+        elsif ( $line =~ /\bsocket\.socket\(/ && $line =~ /\bsubprocess\b/ && $line =~ /\bdup2\b/ ) {
+            $flag->( "Python socket/subprocess reverse shell pattern found running: " . RED $line );
+        }
+    }
+
+    #################################################################
+    # 2. Orphaned named pipes in common drop locations - a FIFO is  #
+    #    rarely used for anything legitimate and is a direct        #
+    #    artifact of the netcat-based reverse shell method even     #
+    #    after the shell session itself has ended.                  #
+    #################################################################
+    for my $dir (qw( /tmp /dev/shm /var/tmp )) {
+        next unless -d $dir;
+        opendir( my $dh, $dir ) or next;
+        my @entries = readdir($dh);
+        closedir($dh);
+        for my $entry (@entries) {
+            next if $entry eq '.' || $entry eq '..';
+            my $path = "$dir/$entry";
+            next unless -p $path;
+            $flag->("Found a named pipe (FIFO) in $dir - a known artifact of netcat-based reverse shells: " . RED $path);
+        }
+    }
+
+    #################################################################
+    # 3. GSocket: disguised kernel-thread process name, known drop  #
+    #    directory pattern, and the GSOCKET_ARGS environment        #
+    #    variable the report says was used to hide connection       #
+    #    parameters from ps.                                        #
+    #################################################################
+    if ( opendir( my $procdh, '/proc' ) ) {
+        my @pids = grep { /^\d+$/ } readdir($procdh);
+        closedir($procdh);
+        for my $pid (@pids) {
+            my $comm;
+            if ( open( my $cfh, '<', "/proc/$pid/comm" ) ) {
+                $comm = <$cfh>;
+                close($cfh);
+                chomp $comm if defined $comm;
+            }
+            if ( defined $comm && $comm =~ /^\[?(?:kcached|gs-dbus)\]?$/ ) {
+                # A genuine kernel thread has no /proc/<pid>/exe target at
+                # all. A process whose name merely mimics one (especially
+                # with the literal bracket characters baked into the name
+                # itself, as GSocket does here) but DOES resolve to a real
+                # executable is impersonating a kernel thread.
+                my $exe_target = readlink("/proc/$pid/exe");
+                if ( defined $exe_target && length $exe_target ) {
+                    $flag->("Found a process named '$comm' (PID $pid) disguised as a kernel thread, but it resolves to a real executable: " . RED $exe_target);
+                }
+            }
+            if ( open( my $efh, '<', "/proc/$pid/environ" ) ) {
+                local $/;
+                my $environ = <$efh>;
+                close($efh);
+                if ( defined $environ && $environ =~ /GSOCKET_ARGS=/ ) {
+                    my $note = ( $environ =~ /HISTFILE=\/dev\/null/ ) ? " (also has HISTFILE=/dev/null set, matching the report's description)" : "";
+                    $flag->("Found GSOCKET_ARGS in the environment of PID $pid - known technique to hide GSocket/gs-netcat connection parameters from ps$note");
+                }
+            }
+        }
+    }
+    for my $dir ( glob('/dev/shm/.gs-*') ) {
+        next unless -d $dir;
+        $flag->("Found a directory matching GSocket's known drop pattern: " . RED $dir);
+    }
+
+    #################################################################
+    # 4. Renamed root-privilege backdoors from the report's          #
+    #    "Privilege Escalation Using Open Source Tools" section.    #
+    #################################################################
+    my @backdoor_names = qw( .libpython-helper .libsystemd-helper .tourch );
+    my @search_dirs = qw( /usr/lib /usr/lib64 /usr/local/bin /usr/bin /bin /tmp /var/tmp /dev/shm );
+    push @search_dirs, "$HOMEDIR" if defined $HOMEDIR && -d $HOMEDIR;
+    for my $dir (@search_dirs) {
+        next unless -d $dir;
+        my $found = run_quiet( 0, 'find', $dir, '-maxdepth', '3', '(', ( map { ( '-name', $_, '-o' ) } @backdoor_names ), '-false', ')' );
+        next unless $found;
+        for my $path ( split /\n/, $found ) {
+            chomp $path;
+            next unless length $path;
+            my $suid_note = '';
+            if ( -f $path && ( ( stat($path) )[2] & 04000 ) ) {
+                $suid_note = YELLOW " [ SETUID bit set ]";
+            }
+            $flag->("Found a filename matching a known SysGoRAT-campaign root-shell backdoor: " . RED $path . $suid_note);
+        }
+    }
+
+    #################################################################
+    # 5. SysGoRAT's systemd persistence artifact.                   #
+    #################################################################
+    if ( -e '/etc/systemd/system/sys-update.service' ) {
+        $flag->("Found /etc/systemd/system/sys-update.service - matches SysGoRAT's documented systemd persistence method");
+    }
+
+    #################################################################
+    # 6. .bashrc sudo-hijack credential harvester and its log file. #
+    #################################################################
+    my $solarwinds_log = run_quiet( 0, 'find', ( defined $HOMEDIR ? $HOMEDIR : '/home' ), '/root', '/tmp', '/var/tmp', '-maxdepth', '3', '-iname', 'Solarwinds.StatusLog.txt' );
+    if ($solarwinds_log) {
+        for my $path ( split /\n/, $solarwinds_log ) {
+            chomp $path;
+            next unless length $path;
+            $flag->("Found a file named Solarwinds.StatusLog.txt - this is the exact decoy filename the report describes being used to log harvested sudo passwords: " . RED $path);
+        }
+    }
+    if ( -e '/root/.bashrc' && open( my $bfh, '<', '/root/.bashrc' ) ) {
+        my $bashrc = do { local $/; <$bfh> };
+        close($bfh);
+        if ( defined $bashrc && $bashrc =~ /\bsudo\s*\(\)|alias\s+sudo\s*=/ ) {
+            $flag->("root's .bashrc defines a sudo alias or function - verify it isn't a credential-harvesting sudo hijack like the one described in the report");
+        }
+    }
+
+    #################################################################
+    # 7. Known C2/exfiltration IP addresses and domains from the    #
+    #    report's IoC list.                                         #
+    #################################################################
+    my @network_iocs = qw(
+        45.88.188.140 198.23.185.234 138.68.244.146 185.21.136.6
+        72.61.89.179 104.194.158.65 109.224.53.140 162.243.175.162
+        154.93.37.228 141.164.58.87 88.80.150.232 88.119.167.57
+        173.212.247.23 104.248.131.53 147.182.224.216 93.93.112.57
+        192.210.183.17
+    );
+    my @network_domains = qw( magento.ink solidmonpe.com wibu-bau-bawang.online beraskencur.site );
+
+    if ( has_command('ss') ) {
+        my $conns = run_quiet( 0, 'ss', '-tn' );
+        for my $line ( split /\n/, $conns ) {
+            for my $ip (@network_iocs) {
+                next unless index( $line, $ip ) != -1;
+                $flag->("Found a network connection to a known SysGoRAT-campaign IP address: " . RED $ip);
+                push @SUMMARY, expand("\t\t\\_ $line");
+                last;
+            }
+        }
+    }
+    if ( open( my $hfh, '<', '/etc/hosts' ) ) {
+        while (<$hfh>) {
+            for my $dom (@network_domains) {
+                next unless /\Q$dom\E/i;
+                $flag->("/etc/hosts references a known SysGoRAT-campaign domain: " . RED $dom);
+                last;
+            }
+        }
+        close($hfh);
+    }
+
+    #################################################################
+    # 8. Known SHA-256 hashes of webshells/scanners/backdoors from   #
+    #    this campaign, checked only in common drop locations to    #
+    #    keep this cheap rather than scanning the whole filesystem. #
+    #################################################################
+    my %known_sha256 = (
+        '2bf7992e6260c1a98c709fa98ec766fb9f27692f338b30b43ac821b824fd849' => 'CVE-2025-55182 (React2Shell) vulnerability scanner',
+        '27d799ceadb570bfca890d4c2572314afe57eecf14083d30409da15afdfc470' => 'CVE-2025-55182 (React2Shell) vulnerability scanner',
+        'd73186cea6cf2cf3d48c09139a9d15521365aab675787b4e7a6f81767331c9f' => 'CVE-2025-55182 (React2Shell) vulnerability scanner',
+        '9e45830171eb607cf2c0fc80f5cc9cc3db39bb937032136990383a595f6f151' => 'CVE-2025-55182 (React2Shell) vulnerability scanner',
+        'c527b94e3d21824a674face4cd9d862e536b60ccbf54573839e3360f9918834' => 'Custom shell backdoor used for privilege escalation',
+        'd94f75a70b5cabaf786ac57177ed841732e62bdcc9a29e06e5b41d9be567bcf' => 'GSocket reverse shell',
+        '44e83f84a5d5219e2f7c3cf1e4f02489cae81361227f46946abe4b8d8245b87' => 'CVE-2021-4034 (PwnKit) exploit binary',
+        '1505a3a727f8899b2ad343519f7bf9c438b8b802f8d6b854f5db3b52f857c76' => 'PHP web shell',
+        '76c58fad4f70cf277a15a499b9a2151ac60e7a6b5c7a9ab684843dcc19f0d0a' => 'PHP web shell',
+        'b1e82c6b0caea177e8bb71ad826867f509c65f0a43a651b50253e7c726566ea' => 'PHP web shell',
+    );
+    my $has_sha256sum = has_command('sha256sum');
+    if ($has_sha256sum) {
+        for my $dir (qw( /tmp /dev/shm /var/tmp )) {
+            next unless -d $dir;
+            opendir( my $dh, $dir ) or next;
+            my @entries = readdir($dh);
+            closedir($dh);
+            for my $entry (@entries) {
+                next if $entry eq '.' || $entry eq '..';
+                my $path = "$dir/$entry";
+                next unless -f $path;
+                my $sum = run_quiet( 4, 'sha256sum', $path );
+                my ($hash) = ( split( /\s+/, $sum ) )[0];
+                next unless $hash && $known_sha256{ lc($hash) };
+                $flag->("$path matches a known hash of " . YELLOW $known_sha256{ lc($hash) });
+            }
+        }
+    }
+
+    #################################################################
+    # 9. Named PHP web shell artifact called out in the report.     #
+    #################################################################
+    if ( -e '/usr/lib/php/plesk_sys_driver.php' ) {
+        $flag->("Found /usr/lib/php/plesk_sys_driver.php - matches the exact web shell filename/path described in the report");
+    }
+
+    return;
 }
 
 sub check_for_bpfdoor {
